@@ -1,0 +1,143 @@
+name: Update complete TODO list
+
+on:
+  push:
+    branches: [dev]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: update-readme-todos
+  cancel-in-progress: false
+
+jobs:
+  update-readme:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out dev
+        uses: actions/checkout@v4
+        with:
+          ref: dev
+          fetch-depth: 0
+
+      - name: Scan Python files and update README TODOs
+        shell: bash
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          import re
+          import subprocess
+
+          root = Path.cwd()
+          readme_path = root / "README.md"
+          text = readme_path.read_text(encoding="utf-8")
+          marker = "### 📝 Complete TODO List"
+          assert text.count(marker) == 1, "TODO section title must occur exactly once"
+
+          start = text.index(marker)
+          end = text.index("\n## ", start + len(marker))
+          section = text[start:end]
+          entry_pattern = re.compile(
+              r"^- \[ \] \*\*(?P<path>.+?):(?P<line>\d+)\*\* - (?P<text>.*)$"
+          )
+
+          old_entries = []
+          for line in section.splitlines():
+              match = entry_pattern.match(line)
+              if match:
+                  old_entries.append({
+                      "path": match.group("path"),
+                      "line": int(match.group("line")),
+                      "text": match.group("text"),
+                  })
+          assert old_entries, "No baseline TODO entries parsed"
+          print(f"Parsed {len(old_entries)} baseline TODO entries")
+
+          subprocess.run(["git", "fetch", "origin", "main"], check=True)
+          changed_files = subprocess.check_output(
+              ["git", "diff", "--name-only", "origin/main...HEAD"],
+              text=True,
+          ).splitlines()
+          changed_py = {path for path in changed_files if path.endswith(".py")}
+          print("Changed Python files:", sorted(changed_py))
+
+          def extract_todos(relative_path, file_text):
+              todos = []
+              for line_number, line in enumerate(file_text.splitlines(), 1):
+                  if "TODO" not in line:
+                      continue
+                  todo_text = line.split("TODO", 1)[1].lstrip()
+                  if todo_text.startswith(":"):
+                      todo_text = todo_text[1:]
+                  todo_text = todo_text.strip()
+                  todos.append({
+                      "path": relative_path,
+                      "line": line_number,
+                      "text": todo_text,
+                  })
+              return todos
+
+          # Search every Python file. Only changed Python paths replace their
+          # baseline entries; all unrelated baseline entries remain untouched.
+          all_current = {}
+          python_file_count = 0
+          for python_path in root.rglob("*.py"):
+              if ".git" in python_path.parts:
+                  continue
+              python_file_count += 1
+              relative_path = python_path.relative_to(root).as_posix()
+              try:
+                  file_text = python_path.read_text(encoding="utf-8")
+              except UnicodeDecodeError:
+                  file_text = python_path.read_text(encoding="utf-8", errors="replace")
+              all_current[relative_path] = extract_todos(relative_path, file_text)
+
+          current_total = sum(len(items) for items in all_current.values())
+          print(f"Scanned {python_file_count} Python files with {current_total} TODO markers")
+
+          final_entries = [
+              entry for entry in old_entries if entry["path"] not in changed_py
+          ]
+          for path in sorted(changed_py):
+              final_entries.extend(all_current.get(path, []))
+
+          final_entries.sort(key=lambda entry: (entry["path"], entry["line"]))
+          rendered_entries = [
+              f'- [ ] **{entry["path"]}:{entry["line"]}** - {entry["text"]}'
+              for entry in final_entries
+          ]
+
+          for previous, current in zip(final_entries, final_entries[1:]):
+              assert (previous["path"], previous["line"]) <= (current["path"], current["line"])
+
+          new_section = marker + "\n\n" + "\n".join(rendered_entries) + "\n"
+          new_text = text[:start] + new_section + text[end:]
+          assert new_text.count(marker) == 1
+          assert new_text.startswith(text[:start])
+          assert new_text.endswith(text[end:])
+
+          readme_path.write_text(new_text, encoding="utf-8")
+          print(f"Final TODO entry count: {len(final_entries)}")
+          for path in sorted(changed_py):
+              print(f"Current TODOs for {path}:")
+              for entry in all_current.get(path, []):
+                  print(f'  {entry["line"]}: {entry["text"]}')
+          PY
+
+      - name: Commit README update and remove temporary workflow
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add README.md
+          if [ -f .github/workflows/update-readme-todos.yml ]; then
+            git rm .github/workflows/update-readme-todos.yml
+          fi
+          if git diff --cached --quiet; then
+            echo "No README or workflow changes to commit"
+            exit 0
+          fi
+          git commit -m "docs: update complete TODO list for dev changes"
+          git push origin HEAD:dev
